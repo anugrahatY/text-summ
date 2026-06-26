@@ -2,6 +2,7 @@ from transformers import pipeline, AutoTokenizer, AutoModelForSeq2SeqLM
 import torch
 import logging
 from .utils import calculate_optimal_summary_length
+import traceback
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -110,7 +111,7 @@ class TextSummarizer:
 
         try:
             # Preprocess text
-            text = self.preprocess_text(text)
+            text = text.strip()
             
             # Load model if not already loaded
             self.load_model(model_name)
@@ -122,17 +123,16 @@ class TextSummarizer:
             logger.info(f"Processing text with {text_length} words using {model_name}")
             
             # Calculate adaptive lengths if not provided
-            if max_length is None or min_length is None:
-                calc_min, calc_max = self.calculate_adaptive_length(text_length, model_name)
-                if max_length is None:
-                    max_length = calc_max
-                if min_length is None:
-                    min_length = calc_min
+            if max_length is None:
+                max_length = config["default_max_length"]
+
+            if min_length is None:
+                min_length = config["default_min_length"]
             
             logger.info(f"Summary target: {min_length}-{max_length} words")
             
             # Handle different text lengths
-            max_input_words = config.get("max_input_words", 400)
+            max_input_words = config.get("max_input_length", 400)
             
             if text_length <= max_input_words:
                 # Single pass summarization for shorter texts
@@ -153,16 +153,24 @@ class TextSummarizer:
             else:
                 # Multi-chunk processing for longer texts
                 logger.info(f"Text too long ({text_length} words), using semantic chunking")
-                chunks = self.create_semantic_chunks(text, model_name)
-                
+                chunks = self.chunk_text(
+                    text,
+                    config.get("max_input_length", 1024) - 50
+                )
+                                
                 if not chunks:
                     logger.error("No valid chunks created")
                     return "Error: Could not process the text."
                 
                 summaries = []
                 # Calculate per-chunk length (ensuring meaningful summaries)
-                chunk_max = max(max_length // len(chunks), 60)  # Minimum 60 words per chunk
-                chunk_min = max(min_length // len(chunks), 20)  # Minimum 20 words per chunk
+                # Better chunk summary lengths
+                chunk_max = min(
+                    config.get("default_max_length", 150),
+                    max(80, max_length // len(chunks))
+                )
+
+                chunk_min = max(30, chunk_max // 3)
                 
                 for i, chunk in enumerate(chunks):
                     try:
@@ -194,7 +202,26 @@ class TextSummarizer:
                     return "Error: Could not generate summaries for any text chunks."
                 
                 # Merge summaries coherently
-                summary = self.merge_summaries_coherently(summaries, model_name, max_length)
+                combined_summary = " ".join(summaries)
+
+                logger.info("Running second-pass summarization")
+
+                if model_name == "t5-small":
+                    summary = self.summarize_with_t5(
+                        combined_summary,
+                        max_length=max_length,
+                        min_length=min_length
+                    )
+                else:
+                    result = self.models[model_name](
+                        combined_summary,
+                        max_length=max_length,
+                        min_length=min_length,
+                        do_sample=False,
+                        repetition_penalty=1.2
+                    )
+
+                    summary = result[0]["summary_text"]
             
             # Post-process summary
             summary = summary.strip()
@@ -211,7 +238,9 @@ class TextSummarizer:
             return summary
         
         except Exception as e:
-            logger.error(f"Error during summarization: {str(e)}")
+            traceback.print_exc()
+            logger.exception(e)
+            raise
             # Enhanced fallback - provide a meaningful excerpt
             sentences = text.split('.')[:3]  # First 3 sentences
             fallback = '. '.join(sentences).strip()
